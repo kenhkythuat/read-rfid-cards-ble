@@ -25,6 +25,8 @@
 #define RELEASES "https://github.com/kenhkythuat/read-rfid-cards-ble/releases"
 #define MANIFEST_URL RELEASES "/latest/download/manifest.json"
 #define URL_SIZE 2048
+// Allow the whole redirect URL plus the GET line and standard request headers.
+#define HTTP_REQUEST_BUFFER_SIZE (URL_SIZE + 256)
 #define MANIFEST_SIZE 2048
 #define BLOCK_SIZE 4096
 #define HTTP_TIMEOUT_MS 8000
@@ -159,20 +161,28 @@ static esp_http_client_handle_t open_release_asset(const char *url, int64_t *len
             .event_handler = capture_redirect,
             .user_data = headers,
             .buffer_size = BLOCK_SIZE,
+            .buffer_size_tx = HTTP_REQUEST_BUFFER_SIZE,
         };
         client = esp_http_client_init(&config);
         if (client == NULL) {
             break;
         }
-        esp_err_t err = esp_http_client_open(client, 0);
-        *length = err == ESP_OK ? esp_http_client_fetch_headers(client) : -1;
+        const esp_err_t err = esp_http_client_open(client, 0);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "GitHub HTTP request failed hop=%u url_bytes=%u: %s",
+                     hop + 1, (unsigned)strlen(current), esp_err_to_name(err));
+            esp_http_client_cleanup(client);
+            client = NULL;
+            break;
+        }
+        *length = esp_http_client_fetch_headers(client);
         const int status = esp_http_client_get_status_code(client);
+        ESP_LOGI(TAG, "GitHub HTTP status=%d hop=%u", status, hop + 1);
         if (*length >= 0 && status == 200) {
             // Later HTTP events do not need the redirect buffer.
             esp_http_client_set_user_data(client, NULL);
             goto done;
         }
-        ESP_LOGI(TAG, "GitHub HTTP status=%d", status);
         esp_http_client_cleanup(client);
         client = NULL;
         if (*length < 0 || (status != 301 && status != 302 && status != 303 &&
