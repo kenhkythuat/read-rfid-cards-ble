@@ -159,10 +159,63 @@ Dự án dùng `partitions_ota_8mb.csv` để chuẩn bị chỗ lưu hai bản 
 | `ota_0` | `0x10000` | 4032 KiB |
 | `ota_1` | `0x400000` | 4032 KiB |
 | `otadata` | `0x7F0000` | 8 KiB |
+| `ota_keys` | `0x7F2000` | 24 KiB |
 
 Khi chuyển một thiết bị từ bảng phân vùng cũ, nạp đầy đủ qua USB bằng `idf.py -p COMx flash monitor` để ghi bootloader, bảng phân vùng, dữ liệu OTA ban đầu và firmware vào `ota_0`. NVS vẫn ở `0x9000` với kích thước 24 KiB để giữ dữ liệu cấu hình Wi-Fi khi nạp theo cách này.
 
-Bảng phân vùng chuẩn bị bộ nhớ cho OTA. Để cập nhật qua Wi-Fi, cần tích hợp phần tải, xác minh firmware và chọn phân vùng khởi động trong ứng dụng. [Tài liệu OTA của ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/v5.3.1/esp32/api-reference/system/ota.html)
+## OTA qua GitHub Releases
+
+ESP32 dùng phiên bản `X.Y.Z` trong `version.txt`. Khi gateway gửi `OTA_CHECK` hợp lệ, thiết bị xếp yêu cầu trong RAM, đợi phiên RFID kết thúc, tắt BLE và kết nối Wi-Fi đã lưu. Mức pin tối thiểu là 30% và ADC phải đọc được. Một phiên nhận tối đa một yêu cầu. Thiết bị ghi kết quả vào serial với tag `RFID_OTA`.
+
+### Thiết lập lần đầu qua USB
+
+Nạp đầy đủ bootloader, firmware và bảng phân vùng bằng `idf.py -p COMx flash monitor`. Bản này bật rollback và thêm phân vùng NVS `ota_keys` tại `0x7F2000`, dung lượng 24 KiB. Dữ liệu Wi-Fi ở phân vùng NVS thông thường. Thực hiện tạo và nạp khóa riêng dưới đây sau khi thoát serial monitor.
+
+```powershell
+$otaKey = python -c 'import secrets; print(secrets.token_hex(32))'
+@('key,type,encoding,value', 'rfid_ota,namespace,,', "gateway_key,data,hex2bin,$otaKey") |
+    Set-Content -Encoding ascii .\build\ota_keys.csv
+python "$env:IDF_PATH\components\nvs_flash\nvs_partition_generator\nvs_partition_gen.py" generate .\build\ota_keys.csv .\build\ota_keys.bin 0x6000
+python -m esptool --chip esp32 -p COMx write_flash 0x7F2000 .\build\ota_keys.bin
+```
+
+Giữ giá trị `$otaKey` trong nơi lưu khóa của bạn để nhập vào gateway. Các file khóa trong `build` chỉ dùng để nạp qua USB. File firmware phát hành OTA có thể dùng chung cho các đầu đọc, còn mỗi đầu đọc có thể có khóa riêng. GATT OTA chỉ nhận yêu cầu khi đã nạp khóa.
+
+### Phát hành bản mới
+
+1. Tăng phiên bản trong `version.txt`, ví dụ từ `1.0.0` lên `1.0.1`, rồi chạy `idf.py build`.
+2. Tính SHA-256 của chính file `build/READ_RFID_BLE.bin` được đính kèm.
+3. Tạo GitHub Release công khai với tag `v1.0.1` trong repo `kenhkythuat/read-rfid-cards-ble`. Đính kèm file `READ_RFID_BLE.bin` và `manifest.json`. Đặt bản phát hành đó làm Latest. [GitHub Release assets](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)
+
+```powershell
+$ver = (Get-Content .\version.txt -Raw).Trim()
+$sha = (Get-FileHash .\build\READ_RFID_BLE.bin -Algorithm SHA256).Hash.ToLowerInvariant()
+@{
+    project = 'READ_RFID_BLE'
+    chip = 'esp32'
+    version = $ver
+    url = "https://github.com/kenhkythuat/read-rfid-cards-ble/releases/download/v$ver/READ_RFID_BLE.bin"
+    sha256 = $sha
+} | ConvertTo-Json | Set-Content -Encoding ascii .\build\manifest.json
+```
+
+ESP32 đọc `https://github.com/kenhkythuat/read-rfid-cards-ble/releases/latest/download/manifest.json` qua HTTPS. Nó so sánh ba thành phần phiên bản theo số và báo `UP_TO_DATE` với bản bằng hoặc thấp hơn. Với bản mới hơn, ESP32 ghi vào slot OTA còn lại, đối chiếu SHA-256 từ manifest và xác minh ảnh ứng dụng trước khi chọn slot mới. Sau khi khởi động, firmware xác nhận bản mới khi dịch vụ BLE và quảng bá kết nối khởi động thành công. [OTA và rollback ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/v5.3.1/esp32/api-reference/system/ota.html)
+
+### Gateway yêu cầu OTA
+
+```powershell
+python gateway.py --address 90:38:0C:6A:96:F6 --ota-check --ota-key-file .\build\ota_keys.csv
+```
+
+Thay MAC ví dụ bằng đầu đọc cần cập nhật. Gateway đọc `gateway_key` trực tiếp từ file CSV đã tạo khi nạp khóa và không in giá trị khóa lên terminal. Nếu bỏ tùy chọn `--ota-key-file`, gateway sẽ hỏi khóa 64 ký tự hex bằng chế độ nhập ẩn. Trong lúc ESP32 đang thức, gateway đọc nonce 16 byte tại characteristic `97d2a860-e4c3-4f85-a923-8a70e87a5703`, rồi ghi có phản hồi vào cùng characteristic.
+
+| Trường | Độ dài |
+| --- | ---: |
+| Phiên bản `01` và opcode `01` | 2 byte |
+| Mã yêu cầu, big-endian | 4 byte |
+| 14 byte đầu của HMAC-SHA256 trên `nonce || sáu byte lệnh` | 14 byte |
+
+Ví dụ phần lệnh trước HMAC là `01 01 00 00 00 2A`. GATT Write thành công xác nhận yêu cầu đã xếp hàng. Xem serial để phân biệt `UP_TO_DATE`, lỗi và `OTA_READY`. Kết quả kiểm tra được xử lý sau khi phiên RFID kết thúc.
 
 ## Build
 

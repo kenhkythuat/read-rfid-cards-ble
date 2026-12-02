@@ -219,6 +219,7 @@ static esp_err_t submit_wifi(httpd_req_t *req)
             atomic_store(&portal->state, state);
             return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Try again.");
         }
+        ESP_LOGI(TAG, "Wi-Fi form received; testing connection");
     }
     httpd_resp_set_status(req, "303 See Other");
     httpd_resp_set_hdr(req, "Location", "/");

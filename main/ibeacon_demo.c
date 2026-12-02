@@ -7,7 +7,9 @@
 #include "esp_bt.h"
 #include "esp_bt_main.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "nvs_flash.h"
+#include "ota_update.h"
 
 static const char *TAG = "RFID_BLE";
 
@@ -49,6 +51,7 @@ static const char *TAG = "RFID_BLE";
 #define SETUP_PRESS_WINDOW_MS 9000
 #define SETUP_MIN_PRESSES 4
 #define SETUP_HOLD_MS 5000
+#define OTA_MIN_BATTERY_PERCENT 30
 
 #define BAT_R1_KOHM 330
 #define BAT_R2_KOHM 100
@@ -440,13 +443,16 @@ void app_main(void)
     if (err == ESP_OK) {
         rfid_ble_publish(&status);
         ESP_ERROR_CHECK_WITHOUT_ABORT(rfid_ble_broadcast(false, &status));
-        ESP_ERROR_CHECK_WITHOUT_ABORT(rfid_ble_open());
+        err = rfid_ble_open();
+        ota_confirm_boot(err == ESP_OK);
+        ESP_ERROR_CHECK_WITHOUT_ABORT(err);
         track_cards(&status, wake_tick);
         rfid_ble_publish(&status);
         rfid_ble_close();
         ESP_ERROR_CHECK_WITHOUT_ABORT(rfid_ble_broadcast(true, &status));
     } else {
         ESP_LOGE(TAG, "BLE RFID service failed: %s", esp_err_to_name(err));
+        ota_confirm_boot(false);
     }
     ESP_ERROR_CHECK(esp_bluedroid_disable());
     ESP_ERROR_CHECK(esp_bluedroid_deinit());
@@ -454,10 +460,26 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_bt_controller_deinit());
     rfid_ble_deinit();
 
+    uint32_t ota_request;
+    if (rfid_ble_ota_request(&ota_request)) {
+        if (status.battery_percent < OTA_MIN_BATTERY_PERCENT || status.battery_percent == UINT8_MAX) {
+            ESP_LOGW(TAG, "OTA skipped: battery must be at least %d%% and ADC valid", OTA_MIN_BATTERY_PERCENT);
+        } else {
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_bt_mem_release(ESP_BT_MODE_BLE));
+            err = ota_update_run(ota_request);
+            if (err == ESP_OK) {
+                esp_restart();
+            }
+            if (err != ESP_ERR_NOT_FINISHED) {
+                ESP_LOGW(TAG, "OTA not installed: %s", esp_err_to_name(err));
+            }
+        }
+    }
     enter_deep_sleep();
 #else
     init_ble();
     ESP_ERROR_CHECK(esp_ble_gap_register_callback(scan_gap_cb));
     ESP_ERROR_CHECK(esp_ble_gap_set_scan_params(&scan_params));
+    ota_confirm_boot(true);
 #endif
 }

@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
+import getpass
+import hmac
 import math
+import secrets
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -17,6 +22,7 @@ if TYPE_CHECKING:
 
 SERVICE_UUID = "97d2a860-e4c3-4f85-a923-8a70e87a5701"
 STATUS_UUID = "97d2a860-e4c3-4f85-a923-8a70e87a5702"
+OTA_UUID = "97d2a860-e4c3-4f85-a923-8a70e87a5703"
 WAKE, STATUS, SLEEP = 1, 2, 3
 TYPES = {WAKE: "WAKE", STATUS: "STATUS", SLEEP: "SLEEP"}
 STATES = {
@@ -98,9 +104,10 @@ def show_packet(
 
 
 class Gateway:
-    def __init__(self, address: str | None, interval: float) -> None:
+    def __init__(self, address: str | None, interval: float, ota_key: bytes | None = None) -> None:
         self.address = address.upper() if address else None
         self.interval = interval
+        self.ota_key = ota_key
         self.tasks: dict[str, asyncio.Task] = {}
         self.retry_after: dict[str, float] = {}
         self.events: dict[tuple[str, int], tuple[int, float]] = {}
@@ -160,6 +167,14 @@ class Gateway:
         try:
             async with BleakClient(device, disconnected_callback=on_disconnect, timeout=8) as client:
                 print(f"[{address}] Đã kết nối GATT", flush=True)
+                if self.ota_key is not None:
+                    try:
+                        request = await asyncio.wait_for(send_ota_request(client, self.ota_key), timeout=8)
+                    except (BleakError, OSError, ValueError, asyncio.TimeoutError) as exc:
+                        print(f"[{address}] OTA_CHECK bị từ chối hoặc lỗi: {exc or type(exc).__name__}", flush=True)
+                    else:
+                        print(f"[{address}] OTA_CHECK đã xếp hàng request={request}", flush=True)
+                        self.ota_key = None
                 while client.is_connected and not disconnected.is_set():
                     data = await asyncio.wait_for(client.read_gatt_char(STATUS_UUID), timeout=5)
                     try:
@@ -199,14 +214,48 @@ class Gateway:
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def send_ota_request(client, key: bytes) -> str:
+    nonce = bytes(await client.read_gatt_char(OTA_UUID))
+    if len(nonce) != 16:
+        raise ValueError("Nonce OTA phải có 16 byte")
+    request_id = secrets.token_bytes(4)
+    command = b"\x01\x01" + request_id
+    tag = hmac.digest(key, nonce + command, "sha256")[:14]
+    await client.write_gatt_char(OTA_UUID, command + tag, response=True)
+    return request_id.hex().upper()
+
+
+def load_ota_key(path: Path | None) -> bytes:
+    if path is None:
+        value = getpass.getpass("Khóa OTA (64 ký tự hex): ")
+    else:
+        with path.open(encoding="utf-8-sig", newline="") as source:
+            records = [row for row in csv.DictReader(source) if row.get("key") == "gateway_key"]
+        if len(records) != 1 or not records[0].get("value"):
+            raise ValueError("File CSV phải có đúng một dòng gateway_key có giá trị")
+        value = records[0]["value"]
+
+    value = value.strip()
+    if len(value) != 64 or any(char not in "0123456789abcdefABCDEF" for char in value):
+        raise ValueError("Khóa OTA phải có đúng 64 ký tự hex")
+    return bytes.fromhex(value)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--address", help="Chỉ theo dõi địa chỉ BLE chỉ định")
     parser.add_argument("--interval", type=float, default=5, help="Chu kỳ đọc GATT theo giây (mặc định 5)")
     parser.add_argument("--decode", metavar="HEX", help="Giải mã payload hoặc gói ADV thô từ log")
+    parser.add_argument("--ota-check", action="store_true", help="Gửi một lệnh kiểm tra OTA tới --address")
+    parser.add_argument("--ota-key-file", type=Path, metavar="CSV", help="Đọc khóa OTA từ file ota_keys.csv")
     args = parser.parse_args()
     if not math.isfinite(args.interval) or args.interval <= 0:
         parser.error("--interval phải là số dương hữu hạn")
+
+    if args.ota_check and (not args.address or args.decode):
+        parser.error('--ota-check cần --address và dùng trong chế độ quét BLE')
+    if args.ota_key_file and not args.ota_check:
+        parser.error("--ota-key-file cần --ota-check")
 
     if args.decode:
         try:
@@ -225,7 +274,15 @@ def main() -> int:
         parser.exit(1, "Cần cài Bleak bằng python -m pip install bleak\n")
 
     try:
-        asyncio.run(Gateway(args.address, args.interval).run())
+        key = None
+        if args.ota_check:
+            try:
+                key = load_ota_key(args.ota_key_file)
+            except (OSError, csv.Error, UnicodeError):
+                parser.error("Không đọc được file CSV chứa khóa OTA")
+            except ValueError as exc:
+                parser.error(str(exc))
+        asyncio.run(Gateway(args.address, args.interval, key).run())
     except KeyboardInterrupt:
         print("Đã dừng gateway.")
     except (BleakError, OSError) as exc:

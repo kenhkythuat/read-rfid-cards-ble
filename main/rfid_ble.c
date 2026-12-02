@@ -8,10 +8,14 @@
 #include "esp_gap_ble_api.h"
 #include "esp_gatts_api.h"
 #include "esp_mac.h"
+#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "mbedtls/md.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 
 #define BLE_BURST_MS 2000
 #define BLE_EVENT_TIMEOUT_MS 2000
@@ -22,6 +26,9 @@
 #define PACKET_SLEEP 3
 #define HEADER_SIZE 10
 #define MAX_PACKET_SIZE (HEADER_SIZE + sizeof(((rfid_status_t *)0)->uid))
+#define OTA_NONCE_SIZE 16
+#define OTA_COMMAND_SIZE 6
+#define OTA_TAG_SIZE 14
 #define SERVICE_UUID_TAIL 0x57, 0x7a, 0xe8, 0x70, 0x8a, 0x23, 0xa9, 0x85, 0x4f, 0xc3, 0xe4, 0x60, 0xa8, 0xd2, 0x97
 
 #define DATA_READY   BIT0
@@ -34,7 +41,7 @@
 #define STOP_ERROR   BIT7
 #define SERVICE_ERROR BIT8
 
-enum { SERVICE, STATUS_DECL, STATUS_VALUE, ATTR_COUNT };
+enum { SERVICE, STATUS_DECL, STATUS_VALUE, OTA_DECL, OTA_VALUE, ATTR_COUNT };
 
 static const char *TAG = "RFID_LINK";
 static uint8_t connectable_data[] = {2, 0x01, 0x06, 17, 0x07, 0x01, SERVICE_UUID_TAIL};
@@ -45,9 +52,11 @@ _Static_assert(sizeof(event_prefix) + HEADER_SIZE <= 31, "Event must fit legacy 
 _Static_assert(MAX_PACKET_SIZE <= 22, "Status must fit a read response at the default ATT MTU");
 static uint8_t service_uuid[] = {0x01, SERVICE_UUID_TAIL};
 static uint8_t status_uuid[] = {0x02, SERVICE_UUID_TAIL};
+static uint8_t ota_uuid[] = {0x03, SERVICE_UUID_TAIL};
 static uint16_t primary_uuid = ESP_GATT_UUID_PRI_SERVICE;
 static uint16_t char_uuid = ESP_GATT_UUID_CHAR_DECLARE;
 static uint8_t read_property = ESP_GATT_CHAR_PROP_BIT_READ;
+static uint8_t ota_property = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_WRITE;
 static uint16_t handles[ATTR_COUNT];
 
 static const esp_gatts_attr_db_t attrs[ATTR_COUNT] = {
@@ -59,6 +68,12 @@ static const esp_gatts_attr_db_t attrs[ATTR_COUNT] = {
                       sizeof(read_property), sizeof(read_property), &read_property}},
     [STATUS_VALUE] = {{ESP_GATT_RSP_BY_APP},
                       {ESP_UUID_LEN_128, status_uuid, ESP_GATT_PERM_READ, MAX_PACKET_SIZE, 0, NULL}},
+    [OTA_DECL] = {{ESP_GATT_AUTO_RSP},
+                  {ESP_UUID_LEN_16, (uint8_t *)&char_uuid, ESP_GATT_PERM_READ,
+                   sizeof(ota_property), sizeof(ota_property), &ota_property}},
+    [OTA_VALUE] = {{ESP_GATT_RSP_BY_APP},
+                   {ESP_UUID_LEN_128, ota_uuid, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
+                    OTA_COMMAND_SIZE + OTA_TAG_SIZE, 0, NULL}},
 };
 
 static esp_ble_adv_params_t connectable_params = {
@@ -86,6 +101,11 @@ static rfid_status_t latest_status;
 static bool accepting_connections;
 static bool peer_connected;
 static esp_bd_addr_t peer_addr;
+static uint8_t ota_nonce[OTA_NONCE_SIZE];
+static uint8_t ota_key[32];
+static bool ota_enabled;
+static bool ota_queued;
+static uint32_t ota_request_id;
 
 static size_t encode_status(uint8_t *out, uint8_t type, const rfid_status_t *status)
 {
@@ -193,6 +213,90 @@ static void send_status(esp_gatt_if_t iface, const esp_ble_gatts_cb_param_t *par
     ESP_LOG_BUFFER_HEX("GATT STATUS HEX", response.attr_value.value, response.attr_value.len);
 }
 
+static bool load_ota_key(void)
+{
+    if (nvs_flash_init_partition("ota_keys") != ESP_OK) {
+        return false;
+    }
+    nvs_handle_t store;
+    bool valid = false;
+    if (nvs_open_from_partition("ota_keys", "rfid_ota", NVS_READONLY, &store) == ESP_OK) {
+        size_t length = sizeof(ota_key);
+        valid = nvs_get_blob(store, "gateway_key", ota_key, &length) == ESP_OK &&
+                length == sizeof(ota_key);
+        nvs_close(store);
+    }
+    nvs_flash_deinit_partition("ota_keys");
+    return valid;
+}
+
+static void read_ota_nonce(esp_gatt_if_t iface, const esp_ble_gatts_cb_param_t *param)
+{
+    esp_gatt_rsp_t response = {0};
+    esp_gatt_status_t status = ESP_GATT_INSUF_AUTHORIZATION;
+    if (ota_enabled) {
+        if (param->read.offset == 0) {
+            response.attr_value.handle = handles[OTA_VALUE];
+            response.attr_value.len = sizeof(ota_nonce);
+            memcpy(response.attr_value.value, ota_nonce, sizeof(ota_nonce));
+            status = ESP_GATT_OK;
+        } else {
+            status = ESP_GATT_INVALID_OFFSET;
+        }
+    }
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_ble_gatts_send_response(
+        iface, param->read.conn_id, param->read.trans_id, status,
+        status == ESP_GATT_OK ? &response : NULL));
+}
+
+static esp_gatt_status_t queue_ota(const esp_ble_gatts_cb_param_t *param)
+{
+    if (!ota_enabled) {
+        return ESP_GATT_INSUF_AUTHORIZATION;
+    }
+    if (param->write.is_prep || param->write.offset != 0) {
+        return ESP_GATT_REQ_NOT_SUPPORTED;
+    }
+    const uint8_t *data = param->write.value;
+    if (param->write.len != OTA_COMMAND_SIZE + OTA_TAG_SIZE || data[0] != 1 || data[1] != 1) {
+        return ESP_GATT_INVALID_PDU;
+    }
+
+    uint8_t message[OTA_NONCE_SIZE + OTA_COMMAND_SIZE];
+    memcpy(message, ota_nonce, OTA_NONCE_SIZE);
+    memcpy(message + OTA_NONCE_SIZE, data, OTA_COMMAND_SIZE);
+    uint8_t hash[32];
+    const mbedtls_md_info_t *sha256 = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (sha256 == NULL || mbedtls_md_hmac(sha256, ota_key, sizeof(ota_key),
+                                         message, sizeof(message), hash) != 0) {
+        return ESP_GATT_ERR_UNLIKELY;
+    }
+    volatile unsigned diff = 0;
+    for (size_t i = 0; i < OTA_TAG_SIZE; ++i) {
+        diff |= hash[i] ^ data[OTA_COMMAND_SIZE + i];
+    }
+    if (diff != 0) {
+        return ESP_GATT_INSUF_AUTHORIZATION;
+    }
+    if (ota_queued) {
+        return ESP_GATT_BUSY;
+    }
+
+    ota_request_id = ((uint32_t)data[2] << 24) | ((uint32_t)data[3] << 16) |
+                     ((uint32_t)data[4] << 8) | data[5];
+    ota_queued = true;
+    esp_fill_random(ota_nonce, sizeof(ota_nonce));
+    ESP_LOGI(TAG, "OTA_CHECK queued request=%08" PRIX32, ota_request_id);
+    return ESP_GATT_OK;
+}
+
+bool rfid_ble_ota_request(uint32_t *request)
+{
+    // The host is already disabled when the main task consumes the request.
+    *request = ota_request_id;
+    return ota_queued;
+}
+
 static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t iface, esp_ble_gatts_cb_param_t *param)
 {
     switch (event) {
@@ -216,6 +320,7 @@ static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t iface, esp_ble_ga
         xEventGroupSetBits(events, param->start.status == ESP_GATT_OK ? SERVICE_READY : SERVICE_ERROR);
         break;
     case ESP_GATTS_CONNECT_EVT:
+        esp_fill_random(ota_nonce, sizeof(ota_nonce));
         xSemaphoreTake(link_lock, portMAX_DELAY);
         peer_connected = true;
         memcpy(peer_addr, param->connect.remote_bda, sizeof(peer_addr));
@@ -237,6 +342,15 @@ static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t iface, esp_ble_ga
     case ESP_GATTS_READ_EVT:
         if (param->read.need_rsp && param->read.handle == handles[STATUS_VALUE]) {
             send_status(iface, param);
+        } else if (param->read.need_rsp && param->read.handle == handles[OTA_VALUE]) {
+            read_ota_nonce(iface, param);
+        }
+        break;
+    case ESP_GATTS_WRITE_EVT:
+        if (param->write.handle == handles[OTA_VALUE] && param->write.need_rsp) {
+            const esp_gatt_status_t status = queue_ota(param);
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_ble_gatts_send_response(
+                iface, param->write.conn_id, param->write.trans_id, status, NULL));
         }
         break;
     default:
@@ -246,6 +360,8 @@ static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t iface, esp_ble_ga
 
 esp_err_t rfid_ble_init(void)
 {
+    ota_enabled = load_ota_key();
+    ESP_LOGI(TAG, "Authenticated OTA requests %s", ota_enabled ? "enabled" : "disabled (no gateway key)");
     events = xEventGroupCreate();
     link_lock = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(events != NULL && link_lock != NULL, ESP_ERR_NO_MEM, TAG, "Create BLE state");

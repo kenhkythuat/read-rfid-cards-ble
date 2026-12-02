@@ -29,3 +29,4 @@ esp_err_t rfid_ble_open(void);
 void rfid_ble_publish(const rfid_status_t *status);
 void rfid_ble_close(void);
 void rfid_ble_deinit(void);
+bool rfid_ble_ota_request(uint32_t *request);
