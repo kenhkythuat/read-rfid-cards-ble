@@ -1,0 +1,26 @@
+menu "RFID BLE Configuration"
+
+    choice IBEACON_MODE
+        bool "BLE Mode"
+        default IBEACON_SENDER
+        help
+            Select the RFID reader or the iBeacon receiver.
+
+        config IBEACON_SENDER
+            bool "RFID BLE Sender Mode"
+            help
+                Advertise RFID lifecycle events and serve status reads over GATT.
+
+        config IBEACON_RECEIVER
+            bool "iBeacon Receiver Mode"
+            help
+                Select the iBeacon Receiver Mode.
+
+    endchoice
+
+    config IBEACON_MODE
+        int
+        default 0 if IBEACON_SENDER
+        default 1 if IBEACON_RECEIVER
+
+endmenu
